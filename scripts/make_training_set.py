@@ -4,9 +4,12 @@
     python scripts/make_training_set.py --source <repo>/data/screw_pick --out ~/groot_data/screw_pick_n25 \
         --n 25 --holdout 3 [--seed 0] [--max-image-age 1.0] [--max-repeat-pct 30] [--trim-still] [--standard-config]
 
-Several sources (`--source A B --n 33 33`) mix datasets with the same layout, e.g. the
-centred and the randomized collections: `--n` gives each source's count, the held-out episodes
-come from the first source, and with one source the episodes picked are the same as before.
+Several sources (`--source A B --n 33 33 --holdout 3 5`) mix datasets with the same layout,
+e.g. the centred and the randomized collections: `--n` and `--holdout` give each source's
+counts (`--holdout 3 0`: none from the second). Each source's held-out episodes are drawn before
+any training ones, from that source alone, so with the same seed and filters a source's
+holdout is the same in every set built from it; with one source the episodes picked are the
+same as before.
 
 The source is never written (the recorder may still be adding to it). The output is two LeRobot
 v2.1 datasets, `<out>` (n episodes) and `<out>_holdout` (holdout episodes, never trained on, for
@@ -236,7 +239,7 @@ def main():
     p.add_argument('--source', required=True, nargs='+', help="the recorder's dataset_dir(s)")
     p.add_argument('--out', required=True, help='training set path (the holdout goes to <out>_holdout)')
     p.add_argument('--n', type=int, required=True, nargs='+', help='training episodes, one count per source')
-    p.add_argument('--holdout', type=int, default=3, help='held-out episodes for evaluation')
+    p.add_argument('--holdout', type=int, nargs='+', default=[3], help='held-out episodes per source')
     p.add_argument('--seed', type=int, default=0)
     p.add_argument('--max-image-age', type=float, default=None, help='skip episodes with a longer image gap (s)')
     p.add_argument('--max-repeat-pct', type=float, default=None, help='skip episodes with more repeated images (%%)')
@@ -253,15 +256,20 @@ def main():
         print(f"{len(episodes)} usable successful episodes in {root}" + (f"; skipped: {skipped}" if skipped else ''))
         sources.append((info, episodes))
     info = sources[0][0]
-    rng = random.Random(args.seed)
-    holdout = spread_sample(sources[0][1], args.holdout, rng) if args.holdout else []
-    held = {(e[0], e[1]) for e in holdout}
-    train = []
-    for (_, episodes), count in zip(sources, args.n):
-        picked = spread_sample([e for e in episodes if (e[0], e[1]) not in held], count, rng)
+    if len(args.holdout) > len(sources):
+        sys.exit('give at most one --holdout per --source')
+    holdouts = args.holdout + [0] * (len(sources) - len(args.holdout))
+    holdout, train = [], []
+    for (_, episodes), count, held_count in zip(sources, args.n, holdouts):
+        # One generator per source, seeded alike: a source's draws do not depend on the others.
+        rng = random.Random(args.seed)
+        held = spread_sample(episodes, held_count, rng) if held_count else []
+        keys = {(e[0], e[1]) for e in held}
+        picked = spread_sample([e for e in episodes if (e[0], e[1]) not in keys], count, rng)
         if len(picked) < count:
             sys.exit(f"only {len(picked)} episodes left for training in {episodes[0][0] if episodes else '?'} "
-                     f"after {len(holdout)} held out; asked for {count}")
+                     f"after {len(held)} held out; asked for {count}")
+        holdout += held
         train += picked
     out = os.path.expanduser(args.out)
     report('train', *write_dataset(info, train, out, args.trim_still))

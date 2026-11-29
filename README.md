@@ -11,7 +11,8 @@ GR00T runs natively on the Thor, outside the ROS container (`setup_thor.sh`).
 | `scripts/make_training_set.py` | Training set from the recorder's dataset: successful episodes, spread over screws, with a held-out set |
 | `scripts/finetune.sh` | Fine-tune (smoke or overnight), logging step time and memory, then `evaluate.sh` |
 | `scripts/serve.sh` | Serve a checkpoint over ZMQ on localhost to arpa_vla's `policy_rollout` |
-| `scripts/evaluate.sh` | Open-loop evaluation of every checkpoint of a run on whole episodes, against the "hold still" baseline (`hold_still.py`) |
+| `scripts/evaluate.sh` | Every checkpoint of a run, as it is saved: open-loop MAE on whole episodes against "hold still" (`hold_still.py`), and the behaviour tests |
+| `scripts/behaviour_tests.py` | Does a checkpoint start, descend and close when the expert did (the first rollout's failure, which MAE hid); `--self-check` runs the oracles |
 
 ## Steps (on the Thor)
 
