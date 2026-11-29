@@ -2,7 +2,7 @@
 """Build a GR00T training set from the arpa_vla recorder's dataset: successful episodes only.
 
     python scripts/make_training_set.py --source <repo>/data/screw_pick --out ~/groot_data/screw_pick_n25 \
-        --n 25 --holdout 3 [--seed 0] [--max-image-age 1.0] [--max-repeat-pct 30]
+        --n 25 --holdout 3 [--seed 0] [--max-image-age 1.0] [--max-repeat-pct 30] [--trim-still] [--standard-config]
 
 The source is never written (the recorder may still be adding to it). The output is two LeRobot
 v2.1 datasets, `<out>` (n episodes) and `<out>_holdout` (holdout episodes, never trained on, for
@@ -12,6 +12,20 @@ instead of the screws nearest the bin (the collector's order). Stats are not wri
 GR00T's `gr00t/data/stats.py` on each output with the UR16e modality config.
 
 Prints a data report: per-joint ranges, and the share of frames where the arm barely moves.
+
+--standard-config keeps only episodes that start in the arm configuration the cell now plans in
+(elbow negative, shoulder pan within +-180 deg: the joint windows of 2026-11-27). 12 early
+successes start elbow-flipped or with the pan wrapped by 360 deg: the same picture with joint
+states far from the rest, and both of Screw_32's successes among them.
+
+--trim-still drops the frames where the arm barely moves and the gripper does not change
+(~70% of a recorded episode: the expert waiting on its depth measurements and detections).
+Kept untrimmed, they hide what starts the descent: the first rollout (2026-11-28, Screw_32) never
+descended, and offline the policy predicted the descent only once it had begun. Each kept
+frame's arm action becomes the arm state of the next kept frame, and its gripper action the
+target in effect just before it, so actions stay "where the arm is next"; the first frame (the
+hover start) is always kept; timestamps are renumbered at the dataset's rate and the video is
+re-encoded from the kept frames (the recorder's settings: H.264, CRF 18, keyframe every second).
 """
 
 import argparse
@@ -19,6 +33,7 @@ import json
 import os
 import random
 import shutil
+import subprocess
 import sys
 from collections import defaultdict
 
@@ -61,6 +76,9 @@ def eligible(root, args):
         if not (os.path.exists(data) and os.path.exists(video)):
             skipped['files missing (still being written?)'] += 1
             continue
+        if args.standard_config and not standard_config(data):
+            skipped['not the standard arm configuration'] += 1
+            continue
         if args.max_image_age is not None and (rec.get('image_max_age_s') or 0) > args.max_image_age:
             skipped[f'image gap over {args.max_image_age} s'] += 1
             continue
@@ -70,6 +88,12 @@ def eligible(root, args):
             continue
         out.append((index, rec))
     return info, sorted(out), dict(skipped)
+
+
+def standard_config(data_path) -> bool:
+    """The episode starts elbow negative with the shoulder pan within +-180 deg (see above)."""
+    first = pq.read_table(data_path).column('observation.state')[0].as_py()
+    return first[2] < 0 and abs(first[0]) <= np.pi
 
 
 def spread_sample(episodes, count, rng):
@@ -90,8 +114,47 @@ def spread_sample(episodes, count, rng):
     return sorted(picked)
 
 
-def write_dataset(root, info, episodes, out):
-    """Copy `episodes` from `root` into a fresh LeRobot v2.1 dataset at `out`, renumbered."""
+def kept_frames(states, actions):
+    """Indices --trim-still keeps: the first frame, frames where the arm moves, and frames
+    where the gripper target changes or its fingers move."""
+    n = len(states)
+    moving = np.any(np.abs(actions[:, :6] - states[:, :6]) >= STILL_RAD, axis=1)
+    target_change = np.r_[False, np.abs(np.diff(actions[:, 6])) > 1e-3]
+    fingers_move = np.r_[np.abs(np.diff(states[:, 7])) > 2e-3, False]
+    keep = moving | target_change | fingers_move
+    keep[0] = True
+    return np.flatnonzero(keep) if n else np.array([], dtype=int)
+
+
+def trimmed_actions(states, actions, kept):
+    """Actions for the kept frames: arm = the next kept frame's arm state, gripper = the target in
+    effect just before it (the last kept frame keeps its own action)."""
+    out = actions[kept].copy()
+    for j in range(len(kept) - 1):
+        out[j, :6] = states[kept[j + 1], :6]
+        out[j, 6] = actions[kept[j + 1] - 1, 6]
+    return out
+
+
+def write_video(src, dst, frames, fps):
+    """Re-encode `frames` (indices) of the video `src` to `dst` with the recorder's settings."""
+    from torchcodec.decoders import VideoDecoder   # GR00T's venv (README: run this script there)
+    decoder = VideoDecoder(src)
+    height, width = decoder[0].shape[1:]
+    cmd = ['ffmpeg', '-hide_banner', '-loglevel', 'error', '-y', '-f', 'rawvideo', '-pix_fmt', 'rgb24',
+           '-s', f'{width}x{height}', '-r', str(fps), '-i', '-', '-c:v', 'libx264', '-preset', 'veryfast',
+           '-crf', '18', '-pix_fmt', 'yuv420p', '-r', str(fps), '-g', str(fps), dst]
+    proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
+    for k in frames:
+        proc.stdin.write(decoder[int(k)].permute(1, 2, 0).contiguous().numpy().tobytes())
+    proc.stdin.close()
+    if proc.wait() != 0:
+        sys.exit(f"ffmpeg failed on {src}: {proc.stderr.read().decode(errors='replace')}")
+
+
+def write_dataset(root, info, episodes, out, trim=False):
+    """Copy `episodes` from `root` into a fresh LeRobot v2.1 dataset at `out`, renumbered;
+    with `trim`, only kept_frames() of each."""
     if os.path.exists(out):
         sys.exit(f"{out} exists; remove it or choose another --out")
     os.makedirs(os.path.join(out, 'meta'))
@@ -103,19 +166,37 @@ def write_dataset(root, info, episodes, out):
         os.makedirs(os.path.dirname(data_dst), exist_ok=True)
         os.makedirs(os.path.dirname(video_dst), exist_ok=True)
         table = pq.read_table(data_src)
+        source_length = table.num_rows
+        if trim:
+            st = np.array(table.column('observation.state').to_pylist(), dtype=np.float64)
+            ac = np.array(table.column('action').to_pylist(), dtype=np.float64)
+            kept = kept_frames(st, ac)
+            table = table.take(pa.array(kept))
+            table = table.set_column(table.schema.get_field_index('action'), 'action',
+                                     pa.array(trimmed_actions(st, ac, kept).astype(np.float32).tolist(),
+                                              type=table.schema.field('action').type))
+            fps = info['fps']
+            table = table.set_column(table.schema.get_field_index('timestamp'), 'timestamp',
+                                     pa.array((np.arange(len(kept)) / fps).astype(np.float32)))
+            table = table.set_column(table.schema.get_field_index('frame_index'), 'frame_index',
+                                     pa.array(np.arange(len(kept), dtype=np.int64)))
         n = table.num_rows
         table = table.set_column(table.schema.get_field_index('episode_index'), 'episode_index',
                                  pa.array(np.full(n, new_index, dtype=np.int64)))
         table = table.set_column(table.schema.get_field_index('index'), 'index',
                                  pa.array(np.arange(frame_index, frame_index + n, dtype=np.int64)))
         pq.write_table(table, data_dst)
-        shutil.copy2(video_src, video_dst)
+        if trim:
+            write_video(video_src, video_dst, kept, info['fps'])
+        else:
+            shutil.copy2(video_src, video_dst)
         states.append(np.array(table.column('observation.state').to_pylist(), dtype=np.float64))
         actions.append(np.array(table.column('action').to_pylist(), dtype=np.float64))
         lengths.append(n)
         frame_index += n
         manifest.append({'episode_index': new_index, 'source_episode_index': source_index,
-                         'episode_id': rec.get('episode_id'), 'target': rec.get('target'), 'length': n})
+                         'episode_id': rec.get('episode_id'), 'target': rec.get('target'), 'length': n,
+                         'source_length': source_length})
     with open(os.path.join(out, 'meta', 'episodes.jsonl'), 'w') as f:
         for new_index, n in enumerate(lengths):
             f.write(json.dumps({'episode_index': new_index, 'tasks': [t['task'] for t in tasks], 'length': n}) + '\n')
@@ -127,7 +208,7 @@ def write_dataset(root, info, episodes, out):
     with open(os.path.join(out, 'meta', 'info.json'), 'w') as f:
         json.dump(new_info, f, indent=2)
     with open(os.path.join(out, 'manifest.json'), 'w') as f:
-        json.dump({'source': os.path.abspath(root), 'episodes': manifest}, f, indent=2)
+        json.dump({'source': os.path.abspath(root), 'trim_still': trim, 'episodes': manifest}, f, indent=2)
     return np.vstack(states), np.vstack(actions)
 
 
@@ -152,6 +233,8 @@ def main():
     p.add_argument('--seed', type=int, default=0)
     p.add_argument('--max-image-age', type=float, default=None, help='skip episodes with a longer image gap (s)')
     p.add_argument('--max-repeat-pct', type=float, default=None, help='skip episodes with more repeated images (%%)')
+    p.add_argument('--trim-still', action='store_true', help='drop the frames where nothing moves (see above)')
+    p.add_argument('--standard-config', action='store_true', help='only episodes in the current arm configuration')
     args = p.parse_args()
 
     root = os.path.expanduser(args.source)
@@ -165,9 +248,9 @@ def main():
     if len(train) < args.n:
         sys.exit(f"only {len(train)} episodes left for training after {len(holdout)} held out; asked for {args.n}")
     out = os.path.expanduser(args.out)
-    report('train', *write_dataset(root, info, train, out))
+    report('train', *write_dataset(root, info, train, out, args.trim_still))
     if holdout:
-        report('holdout', *write_dataset(root, info, holdout, out + '_holdout'))
+        report('holdout', *write_dataset(root, info, holdout, out + '_holdout', args.trim_still))
     print(f"wrote {out} ({len(train)} episodes from {len({tuple(r.get('target', [])[:2]) for _, r in train})} screws)"
           + (f" and {out}_holdout ({len(holdout)})" if holdout else ''))
 
