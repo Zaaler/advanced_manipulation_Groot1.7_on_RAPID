@@ -49,7 +49,8 @@ def summary(folder):
         # The arm at the close: the last executed step of the segment that committed to it.
         seg = max(e['segment'] for e in executed if e['t'] <= close['t'])
         z = np.load(os.path.join(folder, f'segment_{seg:03d}.npz'))
-        d = (flange(z['arm'][int(z['steps']) - 1]) - hover) * 1000
+        n = int(z['steps'])   # 0: the close came before any step, where the arm stood
+        d = (flange(z['arm'][n - 1] if n else z['state'][:6]) - hover) * 1000
         text += f", close {abs(d[2]):.1f} mm below hover, sideways ({d[0]:+.1f}, {d[1]:+.1f}) mm, " \
                 f"object {'yes' if close.get('object') else 'no'}"
     else:
