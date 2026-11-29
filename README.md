@@ -10,6 +10,7 @@ GR00T runs natively on the Thor, outside the ROS container (`setup_thor.sh`).
 | `ur16e/ur16e_config.py` | Modality config: wrist camera; state arm, rail, gripper; action arm (relative) and gripper (absolute), 16-step chunks |
 | `scripts/make_training_set.py` | Training set from the recorder's dataset: successful episodes, spread over screws, with a held-out set |
 | `scripts/finetune.sh` | Fine-tune (smoke or overnight), logging step time and memory, then `evaluate.sh` |
+| `scripts/serve.sh` | Serve a checkpoint over ZMQ on localhost to arpa_vla's `policy_rollout` |
 | `scripts/evaluate.sh` | Open-loop evaluation of every checkpoint of a run on whole episodes, against the "hold still" baseline (`hold_still.py`) |
 
 ## Steps (on the Thor)
@@ -31,6 +32,9 @@ done
 # 3. Fine-tune, with the robot idle (it refuses while collect_picks runs)
 $R/scripts/finetune.sh ~/groot_data/screw_pick_n25 200            # smoke, ~10 min
 $R/scripts/finetune.sh ~/groot_data/screw_pick_n25 10000 32 2000  # overnight, ~5 h, ~120 GB
+
+# Serve a checkpoint to the robot (arpa_vla policy_rollout)
+$R/scripts/serve.sh ~/groot_runs/<run>/checkpoint-10000
 
 # Re-evaluate a run (finetune.sh does this at the end)
 $R/scripts/evaluate.sh ~/groot_runs/<run> ~/groot_data/screw_pick_n25
