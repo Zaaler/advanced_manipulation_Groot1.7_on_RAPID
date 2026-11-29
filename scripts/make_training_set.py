@@ -4,6 +4,10 @@
     python scripts/make_training_set.py --source <repo>/data/screw_pick --out ~/groot_data/screw_pick_n25 \
         --n 25 --holdout 3 [--seed 0] [--max-image-age 1.0] [--max-repeat-pct 30] [--trim-still] [--standard-config]
 
+Several sources (`--source A B --n 33 33`) mix datasets with the same layout, e.g. the
+centred and the randomized collections: `--n` gives each source's count, the held-out episodes
+come from the first source, and with one source the episodes picked are the same as before.
+
 The source is never written (the recorder may still be adding to it). The output is two LeRobot
 v2.1 datasets, `<out>` (n episodes) and `<out>_holdout` (holdout episodes, never trained on, for
 open-loop evaluation), renumbered from 0, each with `manifest.json` mapping its episodes to the
@@ -64,7 +68,8 @@ def episode_files(root, info, index):
 
 
 def eligible(root, args):
-    """Successful source episodes with both files present and acceptable images: [(index, record)]."""
+    """Successful source episodes with both files present and acceptable images:
+    (info, [(root, index, record)], skipped)."""
     info = load_json(os.path.join(root, 'meta', 'info.json'))
     records = load_json(os.path.join(root, 'meta', 'arpa_episodes.json'))
     out, skipped = [], defaultdict(int)
@@ -86,8 +91,8 @@ def eligible(root, args):
                 100.0 * (rec.get('image_repeats') or 0) / rec['length'] > args.max_repeat_pct:
             skipped[f'repeated images over {args.max_repeat_pct}%'] += 1
             continue
-        out.append((index, rec))
-    return info, sorted(out), dict(skipped)
+        out.append((root, index, rec))
+    return info, sorted(out, key=lambda e: e[1]), dict(skipped)
 
 
 def standard_config(data_path) -> bool:
@@ -99,9 +104,9 @@ def standard_config(data_path) -> bool:
 def spread_sample(episodes, count, rng):
     """Up to `count` episodes, round-robin over screws (by target position), seeded."""
     by_screw = defaultdict(list)
-    for index, rec in episodes:
-        target = tuple(round(v, 2) for v in (rec.get('target') or [0, 0, 0])[:2])
-        by_screw[target].append((index, rec))
+    for episode in episodes:
+        target = tuple(round(v, 2) for v in (episode[2].get('target') or [0, 0, 0])[:2])
+        by_screw[target].append(episode)
     screws = sorted(by_screw)
     rng.shuffle(screws)
     for group in by_screw.values():
@@ -111,7 +116,7 @@ def spread_sample(episodes, count, rng):
         for s in screws:
             if by_screw[s] and len(picked) < count:
                 picked.append(by_screw[s].pop())
-    return sorted(picked)
+    return sorted(picked, key=lambda e: (e[0], e[1]))
 
 
 def kept_frames(states, actions):
@@ -152,16 +157,17 @@ def write_video(src, dst, frames, fps):
         sys.exit(f"ffmpeg failed on {src}: {proc.stderr.read().decode(errors='replace')}")
 
 
-def write_dataset(root, info, episodes, out, trim=False):
-    """Copy `episodes` from `root` into a fresh LeRobot v2.1 dataset at `out`, renumbered;
-    with `trim`, only kept_frames() of each."""
+def write_dataset(info, episodes, out, trim=False):
+    """Copy `episodes` [(root, index, record)] into a fresh LeRobot v2.1 dataset at `out`,
+    renumbered; with `trim`, only kept_frames() of each."""
     if os.path.exists(out):
         sys.exit(f"{out} exists; remove it or choose another --out")
     os.makedirs(os.path.join(out, 'meta'))
+    root = episodes[0][0]   # meta files: the sources share them (same recorder)
     tasks = load_jsonl(os.path.join(root, 'meta', 'tasks.jsonl'))
     lengths, manifest, frame_index, states, actions = [], [], 0, [], []
-    for new_index, (source_index, rec) in enumerate(episodes):
-        data_src, video_src = episode_files(root, info, source_index)
+    for new_index, (source, source_index, rec) in enumerate(episodes):
+        data_src, video_src = episode_files(source, info, source_index)
         data_dst, video_dst = episode_files(out, info, new_index)
         os.makedirs(os.path.dirname(data_dst), exist_ok=True)
         os.makedirs(os.path.dirname(video_dst), exist_ok=True)
@@ -194,7 +200,7 @@ def write_dataset(root, info, episodes, out, trim=False):
         actions.append(np.array(table.column('action').to_pylist(), dtype=np.float64))
         lengths.append(n)
         frame_index += n
-        manifest.append({'episode_index': new_index, 'source_episode_index': source_index,
+        manifest.append({'episode_index': new_index, 'source': source, 'source_episode_index': source_index,
                          'episode_id': rec.get('episode_id'), 'target': rec.get('target'), 'length': n,
                          'source_length': source_length})
     with open(os.path.join(out, 'meta', 'episodes.jsonl'), 'w') as f:
@@ -208,7 +214,8 @@ def write_dataset(root, info, episodes, out, trim=False):
     with open(os.path.join(out, 'meta', 'info.json'), 'w') as f:
         json.dump(new_info, f, indent=2)
     with open(os.path.join(out, 'manifest.json'), 'w') as f:
-        json.dump({'source': os.path.abspath(root), 'trim_still': trim, 'episodes': manifest}, f, indent=2)
+        json.dump({'sources': sorted({e[0] for e in episodes}), 'trim_still': trim, 'episodes': manifest}, f,
+                  indent=2)
     return np.vstack(states), np.vstack(actions)
 
 
@@ -226,9 +233,9 @@ def report(name, states, actions):
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument('--source', required=True, help="the recorder's dataset_dir")
+    p.add_argument('--source', required=True, nargs='+', help="the recorder's dataset_dir(s)")
     p.add_argument('--out', required=True, help='training set path (the holdout goes to <out>_holdout)')
-    p.add_argument('--n', type=int, required=True, help='training episodes')
+    p.add_argument('--n', type=int, required=True, nargs='+', help='training episodes, one count per source')
     p.add_argument('--holdout', type=int, default=3, help='held-out episodes for evaluation')
     p.add_argument('--seed', type=int, default=0)
     p.add_argument('--max-image-age', type=float, default=None, help='skip episodes with a longer image gap (s)')
@@ -237,21 +244,30 @@ def main():
     p.add_argument('--standard-config', action='store_true', help='only episodes in the current arm configuration')
     args = p.parse_args()
 
-    root = os.path.expanduser(args.source)
-    info, episodes, skipped = eligible(root, args)
-    print(f"{len(episodes)} usable successful episodes in {root}" +
-          (f"; skipped: {skipped}" if skipped else ''))
+    if len(args.n) != len(args.source):
+        sys.exit(f"give one --n per --source ({len(args.source)} sources, {len(args.n)} counts)")
+    sources = []
+    for source in args.source:
+        root = os.path.abspath(os.path.expanduser(source))
+        info, episodes, skipped = eligible(root, args)
+        print(f"{len(episodes)} usable successful episodes in {root}" + (f"; skipped: {skipped}" if skipped else ''))
+        sources.append((info, episodes))
+    info = sources[0][0]
     rng = random.Random(args.seed)
-    holdout = spread_sample(episodes, args.holdout, rng) if args.holdout else []
-    held = {i for i, _ in holdout}
-    train = spread_sample([e for e in episodes if e[0] not in held], args.n, rng)
-    if len(train) < args.n:
-        sys.exit(f"only {len(train)} episodes left for training after {len(holdout)} held out; asked for {args.n}")
+    holdout = spread_sample(sources[0][1], args.holdout, rng) if args.holdout else []
+    held = {(e[0], e[1]) for e in holdout}
+    train = []
+    for (_, episodes), count in zip(sources, args.n):
+        picked = spread_sample([e for e in episodes if (e[0], e[1]) not in held], count, rng)
+        if len(picked) < count:
+            sys.exit(f"only {len(picked)} episodes left for training in {episodes[0][0] if episodes else '?'} "
+                     f"after {len(holdout)} held out; asked for {count}")
+        train += picked
     out = os.path.expanduser(args.out)
-    report('train', *write_dataset(root, info, train, out, args.trim_still))
+    report('train', *write_dataset(info, train, out, args.trim_still))
     if holdout:
-        report('holdout', *write_dataset(root, info, holdout, out + '_holdout', args.trim_still))
-    print(f"wrote {out} ({len(train)} episodes from {len({tuple(r.get('target', [])[:2]) for _, r in train})} screws)"
+        report('holdout', *write_dataset(info, holdout, out + '_holdout', args.trim_still))
+    print(f"wrote {out} ({len(train)} episodes from {len({tuple(r.get('target', [])[:2]) for _, _, r in train})} screws)"
           + (f" and {out}_holdout ({len(holdout)})" if holdout else ''))
 
 

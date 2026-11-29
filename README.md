@@ -23,6 +23,10 @@ R=~/fall-2026/arpa-agent/src/advanced_manipulation_Groot1.7_on_RAPID
 python $R/scripts/make_training_set.py --source ~/fall-2026/arpa-agent/data/screw_pick \
     --out ~/groot_data/screw_pick_n25 --n 25 --holdout 3
 
+# Trimmed, current arm configuration only; several sources mix (held-out episodes from the first):
+python $R/scripts/make_training_set.py --source <repo>/data/screw_pick_nonrandom <repo>/data/screw_pick \
+    --out ~/groot_data/screw_pick_mix66 --n 33 33 --holdout 3 --trim-still --standard-config
+
 # 2. Normalization statistics, for the set and its holdout
 for d in ~/groot_data/screw_pick_n25 ~/groot_data/screw_pick_n25_holdout; do
   python gr00t/data/stats.py --dataset-path $d --embodiment-tag NEW_EMBODIMENT \
