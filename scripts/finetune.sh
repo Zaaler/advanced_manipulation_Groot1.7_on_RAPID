@@ -3,16 +3,15 @@
 #
 #   scripts/finetune.sh <training set> [steps=200] [batch=32] [save_every=steps]
 #     smoke:     scripts/finetune.sh ~/groot_data/screw_pick_n25 200
-#     overnight: scripts/finetune.sh ~/groot_data/screw_pick_n25 10000 32 2000   (~8 h, ~120 GB)
+#     overnight: scripts/finetune.sh ~/groot_data/screw_pick_n25 10000 32 2000   (~5 h, ~120 GB)
 #
 # A checkpoint is ~24 GB (model plus optimizer, so a run can resume from it); all are kept.
 # Run it with the robot idle: training loads the Thor hard, and a stalling Thor stops the UR's
 # program and the rail drive. It refuses while collect_picks runs.
 #
-# Logs step time and memory (tegrastats), then evaluates every checkpoint open-loop on one
-# training and one held-out episode: predicted actions should track the recorded ones (plots and
-# MAE per checkpoint in the run folder; a model that predicts "hold still" scores MAE ~0.0025 on
-# this data). The backbone stays frozen; the projector and the action head train.
+# Logs step time and memory (tegrastats), then evaluates every checkpoint (scripts/evaluate.sh):
+# open-loop on whole episodes, against the "hold still" baseline. The backbone stays frozen;
+# the projector and the action head train.
 set -euo pipefail
 
 DATA=$(realpath "${1:?usage: $0 <training set> [steps] [batch]}")
@@ -59,24 +58,7 @@ python gr00t/experiment/launch_finetune.py \
   --color-jitter-params brightness 0.3 contrast 0.4 saturation 0.5 hue 0.08 \
   2>&1 | tee "$RUN/train.log"
 end=$(date +%s)
-echo "training: $STEPS steps in $((end - start)) s ($(( (end - start) / STEPS )) s/step incl. loading)" | tee "$RUN/summary.txt"
+echo "training: $STEPS steps in $((end - start)) s ($(python -c "print(f'{($end - $start) / $STEPS:.2f}')") s/step incl. loading)" | tee "$RUN/summary.txt"
 
-for CKPT in $(ls -d "$RUN"/checkpoint-* | sort -t- -k2 -n); do
-  step=${CKPT##*-}
-  for which in train holdout; do
-    ds="$DATA"; [ "$which" = holdout ] && ds="${DATA}_holdout"
-    python gr00t/eval/open_loop_eval.py \
-      --dataset-path "$ds" \
-      --embodiment-tag NEW_EMBODIMENT \
-      --model-path "$CKPT" \
-      --traj-ids 0 \
-      --execution-horizon 16 \
-      --steps 300 \
-      --modality-keys arm gripper \
-      --save-plot-path "$RUN/open_loop_${which}_${step}.png" \
-      > "$RUN/eval_${which}_${step}.log" 2>&1 || echo "eval of $CKPT on $which failed" | tee -a "$RUN/summary.txt"
-    mae=$(grep -oP 'Average MAE across all trajs: \K[0-9.e-]+' "$RUN/eval_${which}_${step}.log" || echo '?')
-    echo "checkpoint $step, $which episode: open-loop MAE $mae" | tee -a "$RUN/summary.txt"
-  done
-done
-echo "done: $RUN (summary.txt, train.log, eval_*.log, open_loop_*.png, tegrastats.log)"
+"$HERE/scripts/evaluate.sh" "$RUN" "$DATA"
+echo "done: $RUN (summary.txt, train.log, tegrastats.log, eval/)"

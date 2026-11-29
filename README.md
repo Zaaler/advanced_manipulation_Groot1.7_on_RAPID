@@ -9,7 +9,8 @@ GR00T runs natively on the Thor, outside the ROS container (`setup_thor.sh`).
 | `setup_thor.sh` | GR00T N1.7 install on the JetPack 7.1 Thor |
 | `ur16e/ur16e_config.py` | Modality config: wrist camera; state arm, rail, gripper; action arm (relative) and gripper (absolute), 16-step chunks |
 | `scripts/make_training_set.py` | Training set from the recorder's dataset: successful episodes, spread over screws, with a held-out set |
-| `scripts/finetune.sh` | Fine-tune (smoke or overnight), then open-loop evaluation of every checkpoint; logs step time and memory |
+| `scripts/finetune.sh` | Fine-tune (smoke or overnight), logging step time and memory, then `evaluate.sh` |
+| `scripts/evaluate.sh` | Open-loop evaluation of every checkpoint of a run on whole episodes, against the "hold still" baseline (`hold_still.py`) |
 
 ## Steps (on the Thor)
 
@@ -29,11 +30,14 @@ done
 
 # 3. Fine-tune, with the robot idle (it refuses while collect_picks runs)
 $R/scripts/finetune.sh ~/groot_data/screw_pick_n25 200            # smoke, ~10 min
-$R/scripts/finetune.sh ~/groot_data/screw_pick_n25 10000 32 2000  # overnight, ~8 h, ~120 GB
+$R/scripts/finetune.sh ~/groot_data/screw_pick_n25 10000 32 2000  # overnight, ~5 h, ~120 GB
+
+# Re-evaluate a run (finetune.sh does this at the end)
+$R/scripts/evaluate.sh ~/groot_runs/<run> ~/groot_data/screw_pick_n25
 ```
 
-Results land in `~/groot_runs/<set>_<steps>steps_<time>/`: `summary.txt` (step time and the
-open-loop MAE of every checkpoint), `train.log`, `tegrastats.log` (memory), and
-`open_loop_{train,holdout}_<step>.png`. The pipeline is right when the
-predicted actions track the recorded ones on the training episode; the held-out one shows how
-far that carries.
+Results land in `~/groot_runs/<set>_<steps>steps_<time>/`: `summary.txt` (step time),
+`train.log`, `tegrastats.log` (memory), and `eval/`: `evaluation.txt` (MAE per checkpoint on
+3 training and all held-out episodes, next to holding still) and a plot per checkpoint and
+episode. The pipeline is right when the predicted actions track the recorded ones on the
+training episodes; the held-out ones show how far that carries.
