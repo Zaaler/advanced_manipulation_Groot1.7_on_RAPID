@@ -172,6 +172,9 @@ def check(root, index, record, info):
     # Exact pose for a recorded depth frame: a bundle (any later row) whose frame has that frame's stamp.
     # The bundle pose stored on a row belongs to a frame ~0.5 s older than the row's own.
     pose_at = {rows['bundle_stamp_ns'][i]: rows['camera_pose'][i] for i in range(n) if rows['bundle_stamp_ns'][i]}
+    if 'color_camera_pose' in rows:   # recorded from 2026-11-29 20:xx: the TF pose at every colour frame
+        pose_at.update({rows['color_stamp_ns'][j]: rows['color_camera_pose'][j] for j in range(n)
+                        if any(rows['color_camera_pose'][j])})
     exact = [j for j in range(n) if rows['depth_matched'][j] and rows['color_stamp_ns'][j] in pose_at]
     if descend:
         # The stop height, before the final descent: frames at least 10 mm above the close's height.
