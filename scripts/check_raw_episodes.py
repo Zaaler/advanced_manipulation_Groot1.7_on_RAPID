@@ -10,7 +10,10 @@ Per episode, from the recorded files only:
               bundle's camera pose), by phase (hover: before the descent; descent; close: the 5
               frames up to the gripper command), and how old the detection is
   depth       valid depth pixels around the detected screw, by phase
-  head z      the head top re-measured from the recorded depth at the hover frames (the pick's own
+  head z      the head top re-measured from the recorded depth where the pick measured it (/pick_screw:
+              the still frames at the end of hover, vs record head_z.hover; /pick_screw_descend, method
+              servo_descend: the still frames at the stop height before the final descent, vs
+              head_z.near), with the pick's own
               method: servo.head_top_z on the world points under the TCP axis), against the head
               z the pick measured (record head_z.hover; it measured around the axis the servo
               left the TCP on, record servo_xy, from 5 frames), over the last hover frames where
@@ -70,6 +73,25 @@ def target_box(detections, camera_pose, target, intr):
     return boxes[i], dist
 
 
+def still_block(rows, frames, min_len=3):
+    """The last run of >= min_len consecutive frames in `frames` with depth matched and the bundle's
+    camera pose unchanged (0.3 mm, 0.001 in the quaternion)."""
+    runs, run = [], []
+    for i in frames:
+        pose = np.array(rows['camera_pose'][i])
+        ok = rows['depth_matched'][i] and pose.any()
+        if ok and run and (np.abs(pose[:3] - np.array(rows['camera_pose'][run[-1]][:3])).max() < 0.0003
+                           and np.abs(pose[3:] - np.array(rows['camera_pose'][run[-1]][3:])).max() < 0.001):
+            run.append(i)
+        else:
+            if len(run) >= min_len:
+                runs.append(run)
+            run = [i] if ok else []
+    if len(run) >= min_len:
+        runs.append(run)
+    return runs[-1] if runs else []
+
+
 def check(root, index, record, info):
     chunk = index // info['chunks_size']
     rows = pq.read_table(os.path.join(root, RAW_FRAMES_PATH.format(episode_chunk=chunk, episode_index=index))).to_pydict()
@@ -115,14 +137,14 @@ def check(root, index, record, info):
                    + (f" ({np.median(dists):.0f} px from its projection)" if dists else '')
                    + f", valid depth in its box {100 * np.mean(valid) if valid else 0:.0f}%")
     # Head z at hover, re-measured from the recorded depth with the bundle's camera pose (same stamp only).
-    hz = (record.get('head_z') or {}).get('hover')
-    # The camera still at the end of the hover (servo done, the pick measuring): bundle pose unchanged
-    # from the last hover frame's, depth matched, so that pose is where every one of these depths was taken.
-    hover = [i for i in phases['hover'] if any(rows['camera_pose'][i])]
-    last = np.array(rows['camera_pose'][hover[-1]]) if hover else None
-    still = [i for i in hover if rows['depth_matched'][i]
-             and np.abs(np.array(rows['camera_pose'][i][:3]) - last[:3]).max() < 0.0003
-             and np.abs(np.array(rows['camera_pose'][i][3:]) - last[3:]).max() < 0.001] if hover else []
+    # Where the pick measured, the camera stood still: the last run of frames (depth matched) whose bundle
+    # pose is unchanged, so that pose is where every one of these depths was taken. /pick_screw: the end of
+    # hover, vs head_z.hover; /pick_screw_descend: the stop height before the final descent, vs head_z.near.
+    descend = record.get('method') == 'servo_descend'
+    window = list(range(0, max(0, close - 1))) if descend else list(phases['hover'])
+    hz = (record.get('head_z') or {}).get('near' if descend else 'hover')
+    still = still_block(rows, window)
+    last = np.array(rows['camera_pose'][still[-1]]) if still else None
     axis = record.get('servo_xy')
     if intr and still and axis:
         clouds = [servo.depth_to_world(depth[i], intr, pose_matrix(rows['camera_pose'][i])) for i in still[-5:]]
@@ -133,7 +155,7 @@ def check(root, index, record, info):
         else:
             out.append('  head z    no depth points under the TCP axis at hover')
     else:
-        out.append(f"  head z    not checked ({'no intrinsics' if not intr else 'no servo_xy' if not axis else 'the camera never stood still at hover'})")
+        out.append(f"  head z    not checked ({'no intrinsics' if not intr else 'no servo_xy' if not axis else 'the camera never stood still there'})")
     # The screw's offset from the servo goal at frame 0, in mm at the head's depth, vs the servo's move.
     goal = record.get('servo_goal_px')
     first = rows['color_stamp_ns'][0]
