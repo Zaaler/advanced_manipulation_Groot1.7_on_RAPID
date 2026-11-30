@@ -181,9 +181,19 @@ def check(root, index, record, info):
         z_close = next((pose_at[rows['color_stamp_ns'][j]][2] for j in reversed(exact) if j <= close), None)
         cand = [j for j in exact if j < close and z_close is not None
                 and pose_at[rows['color_stamp_ns'][j]][2] > z_close + 0.010]
-        # the last ones: still at the stop height (same camera height within 0.5 mm as the last)
-        still = [j for j in cand if cand and abs(pose_at[rows['color_stamp_ns'][j]][2]
-                                                 - pose_at[rows['color_stamp_ns'][cand[-1]]][2]) < 0.0005]
+        # the last run of >= 3 consecutive frames at one camera height (0.3 mm): the stop, measuring
+        runs, run = [], []
+        for j in cand:
+            if run and j == run[-1] + 1 and abs(pose_at[rows['color_stamp_ns'][j]][2]
+                                                 - pose_at[rows['color_stamp_ns'][run[-1]]][2]) < 0.0003:
+                run.append(j)
+            else:
+                if len(run) >= 3:
+                    runs.append(run)
+                run = [j]
+        if len(run) >= 3:
+            runs.append(run)
+        still = runs[-1] if runs else []
     else:
         hover = [j for j in exact if j in set(phases['hover'])]
         still = [j for j in hover if abs(pose_at[rows['color_stamp_ns'][j]][2]
