@@ -6,7 +6,9 @@
 
 Several sources (`--source A B --n 33 33 --holdout 3 5`) mix datasets with the same layout,
 e.g. the centred and the randomized collections: `--n` and `--holdout` give each source's
-counts (`--holdout 3 0`: none from the second). Each source's held-out episodes are drawn before
+counts (`--holdout 3 0`: none from the second). A source `<dir>:centred` or `<dir>:randomized`
+takes only the episodes whose `randomize` flag says so, for a collection that holds both
+(data/screw_pick_depth, 2026-11-29). Each source's held-out episodes are drawn before
 any training ones, from that source alone, so with the same seed and filters a source's
 holdout is the same in every set built from it; with one source the episodes picked are the
 same as before.
@@ -19,6 +21,16 @@ instead of the screws nearest the bin (the collector's order). Stats are not wri
 GR00T's `gr00t/data/stats.py` on each output with the UR16e modality config.
 
 Prints a data report: per-joint ranges, and the share of frames where the arm barely moves.
+
+--cue (2026-11-29; needs the recorder's raw sidecars) adds arpa_vla.target_cue's target cue,
+computed causally over the whole source episode before any trim:
+    overlay          the wrist video gets a green circle on the tracked screw head and a magenta
+                     X where the head shows with the fingertips right above it
+    overlay+offset   that, and observation.state gains 3 values (11 in all): the head minus the
+                     fingertips in floor_link [m] (modality key "target"; train and serve it with
+                     ur16e/ur16e_cue_config.py)
+With the same sources, filters and seed, the episodes picked are those of the set built without
+--cue, so the variants differ only in their input.
 
 --standard-config keeps only episodes that start in the arm configuration the cell now plans in
 (elbow negative, shoulder pan within +-180 deg: the joint windows of 2026-11-27). 12 early
@@ -70,15 +82,28 @@ def episode_files(root, info, index):
     return data, video
 
 
-def eligible(root, args):
-    """Successful source episodes with both files present and acceptable images:
-    (info, [(root, index, record)], skipped)."""
+RANDOMIZE_FILTERS = {'centred': False, 'randomized': True}
+
+
+def parse_source(spec):
+    """'<dir>[:centred|:randomized]' -> (absolute dir, randomize flag wanted or None)."""
+    path, _, kind = spec.rpartition(':')
+    if not path or kind not in RANDOMIZE_FILTERS:
+        path, kind = spec, None
+    return os.path.abspath(os.path.expanduser(path)), RANDOMIZE_FILTERS.get(kind)
+
+
+def eligible(root, args, randomize=None):
+    """Successful source episodes with both files present and acceptable images, and with
+    `randomize` (if given) matching the episode's flag: (info, [(root, index, record)], skipped)."""
     info = load_json(os.path.join(root, 'meta', 'info.json'))
     records = load_json(os.path.join(root, 'meta', 'arpa_episodes.json'))
     out, skipped = [], defaultdict(int)
     for key, rec in records.items():
         index = int(key)
         if rec.get('label') != 'success':
+            continue
+        if randomize is not None and bool(rec.get('randomize')) != randomize:
             continue
         data, video = episode_files(root, info, index)
         if not (os.path.exists(data) and os.path.exists(video)):
@@ -144,8 +169,34 @@ def trimmed_actions(states, actions, kept):
     return out
 
 
-def write_video(src, dst, frames, fps):
-    """Re-encode `frames` (indices) of the video `src` to `dst` with the recorder's settings."""
+REPO_SRC = os.path.abspath(os.path.join(os.path.dirname(__file__), '..', '..'))
+CUE_STATE_NAMES = ['target_dx', 'target_dy', 'target_dz']
+
+
+def source_cues(root, info, index, rec):
+    """arpa_vla.target_cue's cue at every frame of a source episode (from its raw sidecars)."""
+    for pkg in ('arpa_vla', 'arpa_helper_tools'):
+        path = os.path.join(REPO_SRC, pkg)
+        if path not in sys.path:
+            sys.path.insert(0, path)
+    from arpa_vla import target_cue
+    from arpa_vla.lerobot_writer import RAW_DEPTH_PATH, RAW_FRAMES_PATH, decode_depth
+    chunk = index // info['chunks_size']
+    rows = pq.read_table(os.path.join(root, RAW_FRAMES_PATH.format(episode_chunk=chunk, episode_index=index))).to_pydict()
+    cal = rec['calibration']
+    depths = decode_depth(os.path.join(root, RAW_DEPTH_PATH.format(episode_chunk=chunk, episode_index=index)),
+                          int(cal['height']), int(cal['width']))
+    if len(depths) != len(rows['frame_index']):
+        sys.exit(f"episode {index} of {root}: {len(depths)} depth frames for {len(rows['frame_index'])} rows")
+    cues, updates = target_cue.episode_cues(rows, rec['target'], cal, depths)
+    if updates == 0:
+        sys.exit(f"episode {index} of {root}: the screw was never tracked")
+    return cues, target_cue.draw
+
+
+def write_video(src, dst, frames, fps, paint=None):
+    """Re-encode `frames` (indices) of the video `src` to `dst` with the recorder's settings;
+    `paint(k, rgb)`, if given, returns the frame to write for source frame k."""
     from torchcodec.decoders import VideoDecoder   # GR00T's venv (README: run this script there)
     decoder = VideoDecoder(src)
     height, width = decoder[0].shape[1:]
@@ -154,15 +205,19 @@ def write_video(src, dst, frames, fps):
            '-crf', '18', '-pix_fmt', 'yuv420p', '-r', str(fps), '-g', str(fps), dst]
     proc = subprocess.Popen(cmd, stdin=subprocess.PIPE, stderr=subprocess.PIPE)
     for k in frames:
-        proc.stdin.write(decoder[int(k)].permute(1, 2, 0).contiguous().numpy().tobytes())
+        rgb = decoder[int(k)].permute(1, 2, 0).contiguous().numpy()
+        if paint is not None:
+            rgb = paint(int(k), rgb)
+        proc.stdin.write(np.ascontiguousarray(rgb).tobytes())
     proc.stdin.close()
     if proc.wait() != 0:
         sys.exit(f"ffmpeg failed on {src}: {proc.stderr.read().decode(errors='replace')}")
 
 
-def write_dataset(info, episodes, out, trim=False):
+def write_dataset(info, episodes, out, trim=False, cue=None):
     """Copy `episodes` [(root, index, record)] into a fresh LeRobot v2.1 dataset at `out`,
-    renumbered; with `trim`, only kept_frames() of each."""
+    renumbered; with `trim`, only kept_frames() of each; with `cue` ('overlay' or
+    'overlay+offset'), the target cue (see above)."""
     if os.path.exists(out):
         sys.exit(f"{out} exists; remove it or choose another --out")
     os.makedirs(os.path.join(out, 'meta'))
@@ -176,6 +231,11 @@ def write_dataset(info, episodes, out, trim=False):
         os.makedirs(os.path.dirname(video_dst), exist_ok=True)
         table = pq.read_table(data_src)
         source_length = table.num_rows
+        kept = np.arange(source_length)
+        if cue:
+            cues, draw = source_cues(source, info, source_index, rec)
+            if len(cues) != source_length:
+                sys.exit(f"episode {source_index}: {len(cues)} raw rows for {source_length} frames")
         if trim:
             st = np.array(table.column('observation.state').to_pylist(), dtype=np.float64)
             ac = np.array(table.column('action').to_pylist(), dtype=np.float64)
@@ -189,13 +249,21 @@ def write_dataset(info, episodes, out, trim=False):
                                      pa.array((np.arange(len(kept)) / fps).astype(np.float32)))
             table = table.set_column(table.schema.get_field_index('frame_index'), 'frame_index',
                                      pa.array(np.arange(len(kept), dtype=np.int64)))
+        if cue == 'overlay+offset':
+            state = np.array(table.column('observation.state').to_pylist(), dtype=np.float64)
+            offset = np.array([cues[k]['offset_m'] for k in kept])
+            table = table.set_column(table.schema.get_field_index('observation.state'), 'observation.state',
+                                     pa.array(np.hstack([state, offset]).astype(np.float32).tolist(),
+                                              type=table.schema.field('observation.state').type))
         n = table.num_rows
         table = table.set_column(table.schema.get_field_index('episode_index'), 'episode_index',
                                  pa.array(np.full(n, new_index, dtype=np.int64)))
         table = table.set_column(table.schema.get_field_index('index'), 'index',
                                  pa.array(np.arange(frame_index, frame_index + n, dtype=np.int64)))
         pq.write_table(table, data_dst)
-        if trim:
+        if cue:
+            write_video(video_src, video_dst, kept, info['fps'], paint=lambda k, rgb: draw(rgb, cues[k]))
+        elif trim:
             write_video(video_src, video_dst, kept, info['fps'])
         else:
             shutil.copy2(video_src, video_dst)
@@ -210,15 +278,23 @@ def write_dataset(info, episodes, out, trim=False):
         for new_index, n in enumerate(lengths):
             f.write(json.dumps({'episode_index': new_index, 'tasks': [t['task'] for t in tasks], 'length': n}) + '\n')
     shutil.copy2(os.path.join(root, 'meta', 'tasks.jsonl'), os.path.join(out, 'meta', 'tasks.jsonl'))
-    shutil.copy2(os.path.join(root, 'meta', 'modality.json'), os.path.join(out, 'meta', 'modality.json'))
+    modality = load_json(os.path.join(root, 'meta', 'modality.json'))
     new_info = dict(info, total_episodes=len(lengths), total_frames=frame_index, total_videos=len(lengths),
                     total_chunks=max(1, (len(lengths) - 1) // info['chunks_size'] + 1),
                     splits={'train': f'0:{len(lengths)}'})
+    if cue == 'overlay+offset':
+        width = info['features']['observation.state']['shape'][0]
+        modality['state']['target'] = {'start': width, 'end': width + len(CUE_STATE_NAMES)}
+        feature = dict(info['features']['observation.state'], shape=[width + len(CUE_STATE_NAMES)],
+                       names=list(info['features']['observation.state']['names']) + CUE_STATE_NAMES)
+        new_info['features'] = dict(info['features'], **{'observation.state': feature})
+    with open(os.path.join(out, 'meta', 'modality.json'), 'w') as f:
+        json.dump(modality, f, indent=2)
     with open(os.path.join(out, 'meta', 'info.json'), 'w') as f:
         json.dump(new_info, f, indent=2)
     with open(os.path.join(out, 'manifest.json'), 'w') as f:
-        json.dump({'sources': sorted({e[0] for e in episodes}), 'trim_still': trim, 'episodes': manifest}, f,
-                  indent=2)
+        json.dump({'sources': sorted({e[0] for e in episodes}), 'trim_still': trim, 'cue': cue,
+                   'episodes': manifest}, f, indent=2)
     return np.vstack(states), np.vstack(actions)
 
 
@@ -232,11 +308,14 @@ def report(name, states, actions):
         if unit == 'deg':
             lo, hi = np.degrees(lo), np.degrees(hi)
         print(f"  {joint:<14} {lo:9.2f} .. {hi:9.2f} {unit}")
+    for j, name in enumerate(CUE_STATE_NAMES[:max(0, states.shape[1] - len(JOINTS))], len(JOINTS)):
+        print(f"  {name:<14} {1000 * states[:, j].min():9.2f} .. {1000 * states[:, j].max():9.2f} mm")
 
 
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
-    p.add_argument('--source', required=True, nargs='+', help="the recorder's dataset_dir(s)")
+    p.add_argument('--source', required=True, nargs='+',
+                   help="the recorder's dataset_dir(s), each optionally :centred or :randomized")
     p.add_argument('--out', required=True, help='training set path (the holdout goes to <out>_holdout)')
     p.add_argument('--n', type=int, required=True, nargs='+', help='training episodes, one count per source')
     p.add_argument('--holdout', type=int, nargs='+', default=[3], help='held-out episodes per source')
@@ -245,15 +324,16 @@ def main():
     p.add_argument('--max-repeat-pct', type=float, default=None, help='skip episodes with more repeated images (%%)')
     p.add_argument('--trim-still', action='store_true', help='drop the frames where nothing moves (see above)')
     p.add_argument('--standard-config', action='store_true', help='only episodes in the current arm configuration')
+    p.add_argument('--cue', choices=['overlay', 'overlay+offset'], default=None, help='add the target cue (see above)')
     args = p.parse_args()
 
     if len(args.n) != len(args.source):
         sys.exit(f"give one --n per --source ({len(args.source)} sources, {len(args.n)} counts)")
     sources = []
     for source in args.source:
-        root = os.path.abspath(os.path.expanduser(source))
-        info, episodes, skipped = eligible(root, args)
-        print(f"{len(episodes)} usable successful episodes in {root}" + (f"; skipped: {skipped}" if skipped else ''))
+        root, randomize = parse_source(source)
+        info, episodes, skipped = eligible(root, args, randomize)
+        print(f"{len(episodes)} usable successful episodes in {source}" + (f"; skipped: {skipped}" if skipped else ''))
         sources.append((info, episodes))
     info = sources[0][0]
     if len(args.holdout) > len(sources):
@@ -272,9 +352,9 @@ def main():
         holdout += held
         train += picked
     out = os.path.expanduser(args.out)
-    report('train', *write_dataset(info, train, out, args.trim_still))
+    report('train', *write_dataset(info, train, out, args.trim_still, args.cue))
     if holdout:
-        report('holdout', *write_dataset(info, holdout, out + '_holdout', args.trim_still))
+        report('holdout', *write_dataset(info, holdout, out + '_holdout', args.trim_still, args.cue))
     print(f"wrote {out} ({len(train)} episodes from {len({tuple(r.get('target', [])[:2]) for _, _, r in train})} screws)"
           + (f" and {out}_holdout ({len(holdout)})" if holdout else ''))
 

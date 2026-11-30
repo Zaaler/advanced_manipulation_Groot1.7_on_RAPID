@@ -25,6 +25,8 @@ HOLDOUTS=("$@")
 [ ${#HOLDOUTS[@]} -gt 0 ] || HOLDOUTS=("${DATA}_holdout")
 HERE=$(cd "$(dirname "$0")/.." && pwd)
 CONFIG="$HERE/ur16e/ur16e_config.py"
+# The cue sets (make_training_set.py --cue overlay+offset) carry the "target" state key.
+grep -q '"target"' "$DATA/meta/modality.json" && CONFIG="$HERE/ur16e/ur16e_cue_config.py"
 RUN=~/groot_runs/$(basename "$DATA")_${STEPS}steps_$(date +%Y%m%d-%H%M)
 
 if pgrep -f collect_picks >/dev/null; then
@@ -39,7 +41,8 @@ cd ~/Isaac-GR00T
 source .venv/bin/activate
 source scripts/activate_thor.sh
 mkdir -p "$RUN"
-echo "run folder: $RUN"
+echo "$CONFIG" > "$RUN/modality_config.txt"   # serve.sh serves the run's checkpoints with it
+echo "run folder: $RUN (modality config $(basename "$CONFIG"))"
 
 tegrastats --interval 5000 --logfile "$RUN/tegrastats.log" &
 TEGRA=$!

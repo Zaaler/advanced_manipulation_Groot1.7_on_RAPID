@@ -12,6 +12,10 @@ set -euo pipefail
 CKPT=$(realpath "${1:?usage: $0 <checkpoint> [port]}")
 PORT=${2:-5555}
 HERE=$(cd "$(dirname "$0")/.." && pwd)
+# The config the run trained with (finetune.sh records it; older runs: the base config).
+CONFIG="$HERE/ur16e/ur16e_config.py"
+[ -f "$(dirname "$CKPT")/modality_config.txt" ] && CONFIG=$(cat "$(dirname "$CKPT")/modality_config.txt")
+echo "modality config: $(basename "$CONFIG")" >&2
 
 cd ~/Isaac-GR00T
 source .venv/bin/activate
@@ -19,6 +23,6 @@ source scripts/activate_thor.sh
 exec python gr00t/eval/run_gr00t_server.py \
   --model-path "$CKPT" \
   --embodiment-tag NEW_EMBODIMENT \
-  --modality-config-path "$HERE/ur16e/ur16e_config.py" \
+  --modality-config-path "$CONFIG" \
   --host 127.0.0.1 \
   --port "$PORT"

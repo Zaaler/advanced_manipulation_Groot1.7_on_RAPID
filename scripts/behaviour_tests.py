@@ -68,9 +68,11 @@ class Policy:
 
     def chunk(self, image, state):
         state = np.asarray(state, dtype=np.float32)
+        parts = {'arm': state[None, None, :6], 'rail': state[None, None, 6:7], 'gripper': state[None, None, 7:8]}
+        if len(state) == 11:   # the cue sets (ur16e_cue_config.py): + target
+            parts['target'] = state[None, None, 8:11]
         obs = {'video': {'wrist': image[None, None]},
-               'state': {'arm': state[None, None, :6], 'rail': state[None, None, 6:7],
-                         'gripper': state[None, None, 7:8]},
+               'state': parts,
                'language': {'annotation.human.task_description': [[TASK]]}}
         action, _ = self._policy.get_action(obs)
         return np.asarray(action['arm'])[0].astype(float), np.asarray(action['gripper'])[0, :, 0].astype(float)
