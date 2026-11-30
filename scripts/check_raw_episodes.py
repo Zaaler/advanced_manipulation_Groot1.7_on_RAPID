@@ -5,9 +5,9 @@
 
 Per episode, from the recorded files only:
   pairing     colour frames with a depth frame of the same stamp; repeated and missing depth
-  detection   frames where the target screw is detected, chosen as the servo chooses (class
-              exactly 'screw', pick.servo.classes; the box nearest the map target projected with the
-              bundle's camera pose), by phase (hover: before the descent; descent; close: the 5
+  detection   frames where the target screw is detected: class exactly 'screw' (pick.servo.classes),
+              the box nearest the head as the pick found it (record servo_xy at head_z; the map target
+              when absent) projected with the bundle's camera pose, within MAX_OFF_MM, by phase (hover: before the descent; descent; close: the 5
               frames up to the gripper command), and how old the detection is
   depth       valid depth pixels around the detected screw, by phase
   head z      the head top re-measured from the recorded depth where the pick measured it (/pick_screw:
@@ -125,7 +125,13 @@ def check(root, index, record, info):
                    f"max {max(gaps) / 1e6:.0f} ms")
     k = calib.get('k')
     intr = servo.intrinsics_from_k(k) if k else None
-    chosen = [target_box(json.loads(d), rows['camera_pose'][i], record.get('target') or [0, 0, 0], intr)
+    # The head as the pick found it (where the servo left the tip, at the measured head height): the
+    # map can be > 10 mm off (Screw_31: 13.6 mm), so it is not the reference for which box is the target.
+    hz_any = record.get('head_z') or {}
+    head_z = hz_any.get('first', hz_any.get('hover'))
+    ref = ([*record['servo_xy'], head_z] if record.get('servo_xy') and head_z is not None
+           else record.get('target') or [0, 0, 0])
+    chosen = [target_box(json.loads(d), rows['camera_pose'][i], ref, intr)
               for i, d in enumerate(rows['detections'])]
     # Keep only detections within MAX_OFF_MM of the target's projection (pixels -> mm at the box's
     # depth): near the close the fingers hide the target and the detector finds a neighbour.
