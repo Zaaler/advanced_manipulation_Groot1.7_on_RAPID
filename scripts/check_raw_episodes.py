@@ -57,6 +57,7 @@ def pose_matrix(pose):
 
 
 CLASSES = ('screw',)      # pick.servo.classes
+MAX_OFF_MM = 10.0         # a detection farther than this from the target's projection is another screw
 
 
 def target_box(detections, camera_pose, target, intr):
@@ -71,6 +72,17 @@ def target_box(detections, camera_pose, target, intr):
     centers = [servo.bbox_center(b[:2], b[2:]) for b in boxes]
     i, dist = servo.closest_detection(centers, ref)
     return boxes[i], dist
+
+
+def tip_offset(calib):
+    """tip <- camera as a 4x4 (from the record's camera_from_tip), or None."""
+    c = calib.get('camera_from_tip') or {}
+    if 'translation' not in c:
+        return None
+    cam_from_tip = np.eye(4)
+    cam_from_tip[:3, :3] = quat_matrix(*c['quaternion_xyzw'])
+    cam_from_tip[:3, 3] = c['translation']
+    return cam_from_tip   # camera <- tip: world <- tip = (world <- camera) @ this
 
 
 def still_block(rows, frames, min_len=3):
@@ -115,7 +127,15 @@ def check(root, index, record, info):
     intr = servo.intrinsics_from_k(k) if k else None
     chosen = [target_box(json.loads(d), rows['camera_pose'][i], record.get('target') or [0, 0, 0], intr)
               for i, d in enumerate(rows['detections'])]
-    boxes = [c[0] for c in chosen]
+    # Keep only detections within MAX_OFF_MM of the target's projection (pixels -> mm at the box's
+    # depth): near the close the fingers hide the target and the detector finds a neighbour.
+    boxes = []
+    for i, (box, dist) in enumerate(chosen):
+        if box is not None and intr is not None:
+            d = servo.median_roi_depth(depth[i], box[:2], box[2:])
+            if d is None or dist * d / intr[0] * 1000 > MAX_OFF_MM:
+                box = None
+        boxes.append(box)
     # Phases: hover until the descent (the bundle camera drops > 3 mm), descent, close window.
     posed = [i for i in range(n) if any(rows['camera_pose'][i])]
     z0 = rows['camera_pose'][posed[0]][2] if posed else 0.0
@@ -141,16 +161,34 @@ def check(root, index, record, info):
     # pose is unchanged, so that pose is where every one of these depths was taken. /pick_screw: the end of
     # hover, vs head_z.hover; /pick_screw_descend: the stop height before the final descent, vs head_z.near.
     descend = record.get('method') == 'servo_descend'
-    window = list(range(0, max(0, close - 1))) if descend else list(phases['hover'])
     hz = (record.get('head_z') or {}).get('near' if descend else 'hover')
-    still = still_block(rows, window)
-    last = np.array(rows['camera_pose'][still[-1]]) if still else None
+    tip_from_cam = tip_offset(calib)
+    # Exact pose for a recorded depth frame: a bundle (any later row) whose frame has that frame's stamp.
+    # The bundle pose stored on a row belongs to a frame ~0.5 s older than the row's own.
+    pose_at = {rows['bundle_stamp_ns'][i]: rows['camera_pose'][i] for i in range(n) if rows['bundle_stamp_ns'][i]}
+    exact = [j for j in range(n) if rows['depth_matched'][j] and rows['color_stamp_ns'][j] in pose_at]
+    if descend:
+        # The stop height, before the final descent: frames at least 10 mm above the close's height.
+        z_close = next((pose_at[rows['color_stamp_ns'][j]][2] for j in reversed(exact) if j <= close), None)
+        cand = [j for j in exact if j < close and z_close is not None
+                and pose_at[rows['color_stamp_ns'][j]][2] > z_close + 0.010]
+        # the last ones: still at the stop height (same camera height within 0.5 mm as the last)
+        still = [j for j in cand if cand and abs(pose_at[rows['color_stamp_ns'][j]][2]
+                                                 - pose_at[rows['color_stamp_ns'][cand[-1]]][2]) < 0.0005]
+    else:
+        hover = [j for j in exact if j in set(phases['hover'])]
+        still = [j for j in hover if abs(pose_at[rows['color_stamp_ns'][j]][2]
+                                         - pose_at[rows['color_stamp_ns'][hover[-1]]][2]) < 0.0005] if hover else []
+    last = np.array(pose_at[rows['color_stamp_ns'][still[-1]]]) if still else None
     axis = record.get('servo_xy')
-    if intr and still and axis:
-        clouds = [servo.depth_to_world(depth[i], intr, pose_matrix(rows['camera_pose'][i])) for i in still[-5:]]
-        r = servo.head_top_z(np.vstack(clouds), axis, AXIS_RADIUS_M, float(last[2]), 1)
+    if intr and still and axis and tip_from_cam is not None:
+        # As the pick: only points below the fingertips (the open tip frame, 2 mm margin).
+        tip_z = (pose_matrix(last) @ tip_from_cam)[2, 3]
+        clouds = [servo.depth_to_world(depth[j], intr, pose_matrix(pose_at[rows['color_stamp_ns'][j]]))
+                  for j in still[-5:]]
+        r = servo.head_top_z(np.vstack(clouds), axis, AXIS_RADIUS_M, float(tip_z) - 0.002, 1)
         if r:
-            out.append(f"  head z    from the recording {r[0]:.4f} ({r[1]} points) vs the pick's "
+            out.append(f"  head z    from {len(still[-5:])} recorded frames with an exact pose: {r[0]:.4f} ({r[1]} points) vs the pick's "
                        f"{'?' if hz is None else f'{hz:.4f}'}" + ('' if hz is None else f" ({(r[0] - hz) * 1000:+.1f} mm)"))
         else:
             out.append('  head z    no depth points under the TCP axis at hover')
