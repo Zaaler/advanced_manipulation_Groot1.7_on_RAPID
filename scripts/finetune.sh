@@ -28,6 +28,9 @@ CONFIG="$HERE/ur16e/ur16e_config.py"
 # The cue sets (make_training_set.py --cue overlay+offset) carry the "target" state key.
 grep -q '"target"' "$DATA/meta/modality.json" && CONFIG="$HERE/ur16e/ur16e_cue_config.py"
 RUN=~/groot_runs/$(basename "$DATA")_${STEPS}steps_$(date +%Y%m%d-%H%M)
+# Colour jitter: narrowed for the one-scene collection with depth (brain decision 2026-11-29; it would
+# also tint the cue sets' circle and X); the A/B/C sets of 2026-11-28 trained with the wide one.
+JITTER=${JITTER:-"brightness 0.1 contrast 0.1 saturation 0.1 hue 0.02"}
 
 if pgrep -f collect_picks >/dev/null; then
   echo "collect_picks is running: train with the robot idle (see the header)." >&2
@@ -67,7 +70,7 @@ python gr00t/experiment/launch_finetune.py \
   --no-tune-llm --no-tune-visual --tune-projector --tune-diffusion-model \
   --no-use-wandb \
   --dataloader-num-workers 4 \
-  --color-jitter-params brightness 0.3 contrast 0.4 saturation 0.5 hue 0.08 \
+  --color-jitter-params $JITTER \
   2>&1 | tee "$RUN/train.log"
 end=$(date +%s)
 echo "training: $STEPS steps in $((end - start)) s ($(python -c "print(f'{($end - $start) / $STEPS:.2f}')") s/step incl. loading)" | tee "$RUN/summary.txt"
