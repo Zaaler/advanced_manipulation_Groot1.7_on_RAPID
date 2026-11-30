@@ -5,15 +5,19 @@
 
 Per episode, from the recorded files only:
   pairing     colour frames with a depth frame of the same stamp; repeated and missing depth
-  detection   frames with a screw detection, by phase (hover: before the descent; descent;
-              close: the 5 frames up to the gripper command), and how old the detection is
+  detection   frames where the target screw is detected, chosen as the servo chooses (class
+              exactly 'screw', pick.servo.classes; the box nearest the map target projected with the
+              bundle's camera pose), by phase (hover: before the descent; descent; close: the 5
+              frames up to the gripper command), and how old the detection is
   depth       valid depth pixels around the detected screw, by phase
   head z      the head top re-measured from the recorded depth at the hover frames (the pick's own
               method: servo.head_top_z on the world points under the TCP axis), against the head
               z the pick measured (record head_z.hover; it measured around the axis the servo
-              left the TCP on, record servo_xy, from 5 frames): should agree within ~1 mm
+              left the TCP on, record servo_xy, from 5 frames), over the last hover frames where
+              the camera stood still (bundle pose unchanged), so the bundle pose fits the depth
   servo       the screw's offset from the servo goal pixel at frame 0, in mm at the head's depth,
-              against the sideways move the servo then made (record servo_xy - frame-0 TCP): the
+              against the sideways move the servo then made (record servo_xy - frame-0 TCP), at the
+              first frame whose detection is from the hover (bundle stamp >= frame 0's colour): the
               overlay / head-offset input is only useful if these agree
 
 Needs numpy and pyarrow (GR00T's venv, or the container) and ffmpeg.
@@ -49,10 +53,21 @@ def pose_matrix(pose):
     return t
 
 
-def screw_box(detections):
-    """The most confident screw box [u0, v0, u1, v1], or None."""
-    screws = [d for d in detections if 'screw' in str(d[0]).lower()]
-    return max(screws, key=lambda d: d[2])[1] if screws else None
+CLASSES = ('screw',)      # pick.servo.classes
+
+
+def target_box(detections, camera_pose, target, intr):
+    """(box [u0, v0, u1, v1], pixels from the target's projection) of the servo's choice, or (None, None)."""
+    boxes = [d[1] for d in detections if str(d[0]).lower() in CLASSES]
+    if not boxes or not any(camera_pose) or intr is None:
+        return None, None
+    cam = np.linalg.inv(pose_matrix(camera_pose)) @ np.array([*target[:3], 1.0])
+    ref = servo.project(cam[:3], intr)
+    if ref is None:
+        return None, None
+    centers = [servo.bbox_center(b[:2], b[2:]) for b in boxes]
+    i, dist = servo.closest_detection(centers, ref)
+    return boxes[i], dist
 
 
 def check(root, index, record, info):
@@ -76,10 +91,13 @@ def check(root, index, record, info):
                    f"max {max(gaps) / 1e6:.0f} ms")
     k = calib.get('k')
     intr = servo.intrinsics_from_k(k) if k else None
-    boxes = [screw_box(json.loads(d)) for d in rows['detections']]
+    chosen = [target_box(json.loads(d), rows['camera_pose'][i], record.get('target') or [0, 0, 0], intr)
+              for i, d in enumerate(rows['detections'])]
+    boxes = [c[0] for c in chosen]
     # Phases: hover until the descent (the bundle camera drops > 3 mm), descent, close window.
-    z0 = rows['camera_pose'][0][2]
-    descent = next((i for i in range(n) if rows['camera_pose'][i][2] < z0 - 0.003 and rows['bundle_stamp_ns'][i]), close)
+    posed = [i for i in range(n) if any(rows['camera_pose'][i])]
+    z0 = rows['camera_pose'][posed[0]][2] if posed else 0.0
+    descent = next((i for i in posed if rows['camera_pose'][i][2] < z0 - 0.003), close)
     phases = {'hover': range(0, descent), 'descent': range(descent, max(descent, close - 5)),
               'close': range(max(0, close - 5), close + 1)}
     for name, frames in phases.items():
@@ -92,26 +110,34 @@ def check(root, index, record, info):
             u0, v0, u1, v1 = (int(round(v)) for v in boxes[i])
             roi = depth[i, max(0, v0):v1, max(0, u0):u1]
             valid.append((roi > 0).mean() if roi.size else 0.0)
-        out.append(f"  {name:8s}  frames {frames[0]}-{frames[-1]}: screw detected {len(det)}/{len(frames)}, "
-                   f"valid depth in its box {100 * np.mean(valid) if valid else 0:.0f}%")
+        dists = [chosen[i][1] for i in det]
+        out.append(f"  {name:8s}  frames {frames[0]}-{frames[-1]}: target screw detected {len(det)}/{len(frames)}"
+                   + (f" ({np.median(dists):.0f} px from its projection)" if dists else '')
+                   + f", valid depth in its box {100 * np.mean(valid) if valid else 0:.0f}%")
     # Head z at hover, re-measured from the recorded depth with the bundle's camera pose (same stamp only).
     hz = (record.get('head_z') or {}).get('hover')
-    same = [i for i in phases['hover'] if rows['bundle_stamp_ns'][i] == rows['depth_stamp_ns'][i] != 0]
+    # The camera still at the end of the hover (servo done, the pick measuring): bundle pose unchanged
+    # from the last hover frame's, depth matched, so that pose is where every one of these depths was taken.
+    hover = [i for i in phases['hover'] if any(rows['camera_pose'][i])]
+    last = np.array(rows['camera_pose'][hover[-1]]) if hover else None
+    still = [i for i in hover if rows['depth_matched'][i]
+             and np.abs(np.array(rows['camera_pose'][i][:3]) - last[:3]).max() < 0.0003
+             and np.abs(np.array(rows['camera_pose'][i][3:]) - last[3:]).max() < 0.001] if hover else []
     axis = record.get('servo_xy')
-    if intr and same and axis:
-        # The last hover frames: the servo has finished, the TCP is over the head (as when the pick measured).
-        clouds = [servo.depth_to_world(depth[i], intr, pose_matrix(rows['camera_pose'][i])) for i in same[-5:]]
-        r = servo.head_top_z(np.vstack(clouds), axis, AXIS_RADIUS_M, float(rows['camera_pose'][same[-1]][2]), 1)
+    if intr and still and axis:
+        clouds = [servo.depth_to_world(depth[i], intr, pose_matrix(rows['camera_pose'][i])) for i in still[-5:]]
+        r = servo.head_top_z(np.vstack(clouds), axis, AXIS_RADIUS_M, float(last[2]), 1)
         if r:
             out.append(f"  head z    from the recording {r[0]:.4f} ({r[1]} points) vs the pick's "
                        f"{'?' if hz is None else f'{hz:.4f}'}" + ('' if hz is None else f" ({(r[0] - hz) * 1000:+.1f} mm)"))
         else:
             out.append('  head z    no depth points under the TCP axis at hover')
     else:
-        out.append(f"  head z    not checked ({'no intrinsics' if not intr else 'no servo_xy' if not axis else 'no hover frame whose bundle has the depth stamp'})")
+        out.append(f"  head z    not checked ({'no intrinsics' if not intr else 'no servo_xy' if not axis else 'the camera never stood still at hover'})")
     # The screw's offset from the servo goal at frame 0, in mm at the head's depth, vs the servo's move.
     goal = record.get('servo_goal_px')
-    i0 = next((i for i in phases['hover'] if boxes[i] is not None), None)
+    first = rows['color_stamp_ns'][0]
+    i0 = next((i for i in phases['hover'] if boxes[i] is not None and rows['bundle_stamp_ns'][i] >= first), None)
     if intr and goal and i0 is not None and record.get('servo_xy'):
         u0, v0, u1, v1 = boxes[i0]
         d = servo.median_roi_depth(depth[i0], (u0, v0), (u1, v1))
