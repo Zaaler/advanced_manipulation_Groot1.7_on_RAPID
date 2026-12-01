@@ -29,6 +29,8 @@ computed causally over the whole source episode before any trim:
     overlay+offset   that, and observation.state gains 3 values (11 in all): the head minus the
                      fingertips in floor_link [m] (modality key "target"; train and serve it with
                      ur16e/ur16e_cue_config.py)
+    offset           the 3 state values alone, the wrist video as recorded (2026-11-30: does the
+                     depth-derived offset help without the overlay?)
 With the same sources, filters and seed, the episodes picked are those of the set built without
 --cue, so the variants differ only in their input.
 
@@ -217,7 +219,7 @@ def write_video(src, dst, frames, fps, paint=None):
 def write_dataset(info, episodes, out, trim=False, cue=None):
     """Copy `episodes` [(root, index, record)] into a fresh LeRobot v2.1 dataset at `out`,
     renumbered; with `trim`, only kept_frames() of each; with `cue` ('overlay' or
-    'overlay+offset'), the target cue (see above)."""
+    'overlay+offset' or 'offset'), the target cue (see above)."""
     if os.path.exists(out):
         sys.exit(f"{out} exists; remove it or choose another --out")
     os.makedirs(os.path.join(out, 'meta'))
@@ -249,7 +251,7 @@ def write_dataset(info, episodes, out, trim=False, cue=None):
                                      pa.array((np.arange(len(kept)) / fps).astype(np.float32)))
             table = table.set_column(table.schema.get_field_index('frame_index'), 'frame_index',
                                      pa.array(np.arange(len(kept), dtype=np.int64)))
-        if cue == 'overlay+offset':
+        if cue in ('overlay+offset', 'offset'):
             state = np.array(table.column('observation.state').to_pylist(), dtype=np.float64)
             offset = np.array([cues[k]['offset_m'] for k in kept])
             table = table.set_column(table.schema.get_field_index('observation.state'), 'observation.state',
@@ -261,7 +263,7 @@ def write_dataset(info, episodes, out, trim=False, cue=None):
         table = table.set_column(table.schema.get_field_index('index'), 'index',
                                  pa.array(np.arange(frame_index, frame_index + n, dtype=np.int64)))
         pq.write_table(table, data_dst)
-        if cue:
+        if cue and cue != 'offset':
             write_video(video_src, video_dst, kept, info['fps'], paint=lambda k, rgb: draw(rgb, cues[k]))
         elif trim:
             write_video(video_src, video_dst, kept, info['fps'])
@@ -282,7 +284,7 @@ def write_dataset(info, episodes, out, trim=False, cue=None):
     new_info = dict(info, total_episodes=len(lengths), total_frames=frame_index, total_videos=len(lengths),
                     total_chunks=max(1, (len(lengths) - 1) // info['chunks_size'] + 1),
                     splits={'train': f'0:{len(lengths)}'})
-    if cue == 'overlay+offset':
+    if cue in ('overlay+offset', 'offset'):
         width = info['features']['observation.state']['shape'][0]
         modality['state']['target'] = {'start': width, 'end': width + len(CUE_STATE_NAMES)}
         feature = dict(info['features']['observation.state'], shape=[width + len(CUE_STATE_NAMES)],
@@ -324,7 +326,7 @@ def main():
     p.add_argument('--max-repeat-pct', type=float, default=None, help='skip episodes with more repeated images (%%)')
     p.add_argument('--trim-still', action='store_true', help='drop the frames where nothing moves (see above)')
     p.add_argument('--standard-config', action='store_true', help='only episodes in the current arm configuration')
-    p.add_argument('--cue', choices=['overlay', 'overlay+offset'], default=None, help='add the target cue (see above)')
+    p.add_argument('--cue', choices=['overlay', 'overlay+offset', 'offset'], default=None, help='add the target cue (see above)')
     args = p.parse_args()
 
     if len(args.n) != len(args.source):
