@@ -9,11 +9,13 @@ set -euo pipefail
 VENV=~/act-venv
 TORCH_INDEX=https://download.pytorch.org/whl/cu132
 
-uv venv --python /usr/bin/python3.12 "$VENV"
+[ -x "$VENV/bin/python" ] || uv venv --python /usr/bin/python3.12 "$VENV"   # re-runs keep it
 source "$VENV/bin/activate"
 uv pip install --index-url "$TORCH_INDEX" "torch==2.13.0+cu132" "torchvision==0.28.0+cu132"
 printf 'torch==2.13.0+cu132\ntorchvision==0.28.0+cu132\n' > "$VENV/constraints.txt"
-uv pip install --constraint "$VENV/constraints.txt" --extra-index-url "$TORCH_INDEX" \
+# PyPI only from here: the torch index also carries old copies of common packages (requests 2.28),
+# which uv would take from it first. Torch is installed and pinned already.
+uv pip install --constraint "$VENV/constraints.txt" \
   "lerobot==0.7.0" pyzmq msgpack msgpack-numpy pyarrow
 python - <<'EOF'
 import torch, lerobot

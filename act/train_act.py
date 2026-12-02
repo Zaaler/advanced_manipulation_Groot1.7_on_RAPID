@@ -90,7 +90,8 @@ def main():
         policy.load_state_dict(torch.load(os.path.join(ckpt, 'policy.pt'), map_location=device))
         state = torch.load(os.path.join(ckpt, 'optimizer.pt'), map_location=device)
         optimizer.load_state_dict(state['optimizer'])
-        torch.set_rng_state(state['torch_rng'])
+        torch.set_rng_state(state['torch_rng'].cpu())   # map_location moved it; the CPU generator's state
+        np.random.seed(args.seed + start)   # the batch sampler: a fresh draw, not step 1's again
         stats = ac.load_stats(os.path.join(ckpt, 'stats.json'))
         print(f"resumed from {ckpt}", flush=True)
     with open(os.path.join(out, 'run.json'), 'w') as f:
