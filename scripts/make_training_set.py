@@ -39,10 +39,11 @@ the training episodes are exactly that set's, minus every episode on the named s
 <out>_holdout is every usable episode on those screws (from all sources), so the new set is a
 subset of the old one and its holdout is screws the policy never saw. The screw of an episode is
 the target name collect_picks logged for it in <source>/sessions/*.jsonl. --holdout is ignored in
-this mode. --n (one per source) caps each source's training episodes: below a source's share they
-are subsampled by the seeded round-robin over screws, so with the same seed a smaller --n takes a
-prefix of a larger one's picks and the sets nest (2026-12-02, the data curve with screws held
-out). The build refuses if a training target lies within 10 mm of a held-out screw.
+this mode. Below the remaining episodes, sum(--n) of them are taken as the first N of one seeded
+order over all of them (covering_order: round-robin over the screws, one episode a screw a round,
+centred and randomized alternating), so every N covers as many screws as it can (25 episodes: 25
+screws), keeps the ~1:1 centred/randomized mix, and a smaller N is a prefix of a larger one (the
+sets nest; 2026-12-02, the data curve with screws held out). The build refuses if a training target lies within 10 mm of a held-out screw.
 
 --standard-config keeps only episodes that start in the arm configuration the cell now plans in
 (elbow negative, shoulder pan within +-180 deg: the joint windows of 2026-11-27). 12 early
@@ -169,6 +170,31 @@ def spread_sample(episodes, count, rng):
             if by_screw[s] and len(picked) < count:
                 picked.append(by_screw[s].pop())
     return sorted(picked, key=lambda e: (e[0], e[1]))
+
+
+def covering_order(episodes, rng):
+    """All `episodes` in one seeded order whose every prefix covers as many screws as it can: round-robin
+    over the screws (shuffled), one episode a screw a round; within a screw, centred and randomized
+    alternate globally (a screw without the kind due gives the other), so a prefix keeps ~1:1."""
+    by_screw = defaultdict(lambda: {False: [], True: []})
+    for episode in episodes:
+        target = tuple(round(v, 2) for v in (episode[2].get('target') or [0, 0, 0])[:2])
+        by_screw[target][bool(episode[2].get('randomize'))].append(episode)
+    screws = sorted(by_screw)
+    rng.shuffle(screws)
+    for kinds in by_screw.values():
+        for group in kinds.values():
+            group.sort(key=lambda e: (e[0], e[1]))
+            rng.shuffle(group)
+    order, due = [], False
+    while any(by_screw[s][False] or by_screw[s][True] for s in screws):
+        for s in screws:
+            kinds = by_screw[s]
+            kind = due if kinds[due] else (not due)
+            if kinds[kind]:
+                order.append(kinds[kind].pop())
+                due = not due
+    return order
 
 
 def kept_frames(states, actions):
@@ -400,13 +426,12 @@ def main():
     holdout, train = [], []
     if args.exclude_screws:
         holdout, train = held_out_screws(sources, args.exclude_screws, args.train_from)
-        capped = []
-        for source, count in zip(args.source, args.n):   # each source's cap (centred / randomized)
-            randomize = parse_source(source)[1]
-            pool = [e for e in train if randomize is None or bool(e[2].get('randomize')) == randomize]
-            capped += pool if count >= len(pool) else spread_sample(pool, count, random.Random(args.seed))
-            print(f"{source}: {min(count, len(pool))} of {len(pool)} training episodes")
-        train = sorted(capped, key=lambda e: (e[0], e[1]))
+        total = sum(args.n)
+        if total < len(train):
+            train = sorted(covering_order(train, random.Random(args.seed))[:total], key=lambda e: (e[0], e[1]))
+        kinds = sum(bool(e[2].get('randomize')) for e in train)
+        screws = len({tuple(round(v, 2) for v in e[2]['target'][:2]) for e in train})
+        print(f"training: {len(train)} episodes ({len(train) - kinds} centred, {kinds} randomized) on {screws} screws")
         sources = []
     for (_, episodes), count, held_count in zip(sources, args.n, holdouts):
         # One generator per source, seeded alike: a source's draws do not depend on the others.

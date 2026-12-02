@@ -2,9 +2,10 @@
 # How much data does the depth-cue policy need, on seen and unseen screws? (2026-12-02, the user.)
 # Every set holds out the same 8 screws as D_overlay_offset_heldout (Screw_0 2 10 13 20 25 27 34):
 # its training episodes are D_offset101's minus every episode on them (74: 36 centred, 38
-# randomized), subsampled to N = 25 and 50 in that ratio; the holdout is every episode on the 8
-# screws, the same in all sets. make_training_set.py --exclude-screws --n subsamples by the seeded
-# round-robin over screws, so the sets nest (25 in 50 in 74). Depth-only at 25, 50, 74, and
+# randomized on 26 screws); the holdout is every episode on the 8 screws, the same in all sets.
+# N is the first N of one seeded order (make_training_set.py covering_order): round-robin over the
+# screws, centred and randomized alternating, so N = 25 covers 25 screws (11 + 14), N = 50 all 26
+# (23 + 27), and the sets nest (25 in 50 in 74): the curve varies the examples, not the coverage. Depth-only at 25, 50, 74, and
 # depth+overlay at 25 (its 74 is D_overlay_offset_heldout). Same recipe as D_offset101 otherwise:
 # 10,000 steps, batch 32. The cell test of each: the 8 unseen and the 26 seen screws, same session.
 #
@@ -24,7 +25,7 @@ SRC=$(cd "$HERE/../.." && pwd)/data/screw_pick_depth
 SCREWS="Screw_0 Screw_2 Screw_10 Screw_13 Screw_20 Screw_25 Screw_27 Screw_34"
 SETS=${SETS:-D_offset_ho25 D_overlay_offset_ho25 D_offset_ho50 D_offset_ho74}
 
-counts() {   # centred randomized, in the 74's 36:38 ratio
+counts() {   # their sum is N (make_training_set.py takes the first N of covering_order)
   case $1 in
     *ho25) echo "12 13" ;; *ho50) echo "24 26" ;; *ho74) echo "36 38" ;;
     *) echo "unknown N in $1" >&2; return 1 ;;
