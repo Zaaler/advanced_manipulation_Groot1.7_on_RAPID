@@ -14,8 +14,12 @@ STEPS=${STEPS:-60000}
 [ -f "$SET/held_out_screws.txt" ] || { echo "$SET is not built: run scripts/train_d_overlay_offset_heldout.sh first." >&2; exit 1; }
 mkdir -p ~/act_runs
 OUT=~/act_runs/act_overlay_offset_heldout_${STEPS}steps
+if [ -f "$OUT/held_out_screws.txt" ] && ! cmp -s "$OUT/held_out_screws.txt" "$SET/held_out_screws.txt"; then
+  echo "$OUT was trained with other held-out screws ($(cat "$OUT/held_out_screws.txt")): move it away first." >&2
+  exit 1
+fi
+mkdir -p "$OUT"
+cp "$SET/held_out_screws.txt" "$OUT/"
 source ~/act-venv/bin/activate
-cp "$SET/held_out_screws.txt" "$OUT/" 2>/dev/null || true
 python "$(dirname "$0")/train_act.py" --data "$SET" --out "$OUT" --steps "$STEPS" \
     --save-every $(( STEPS < 10000 ? STEPS : 10000 )) --resume
-cp "$SET/held_out_screws.txt" "$OUT/"

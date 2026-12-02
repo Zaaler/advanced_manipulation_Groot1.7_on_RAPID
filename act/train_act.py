@@ -112,8 +112,7 @@ def main():
             'action': torch.from_numpy((np.stack(chunks) - stats['action_mean']) / stats['action_std']).float().to(device),
             'action_is_pad': torch.from_numpy(np.stack(pads)).to(device),
         }
-        with torch.autocast('cuda', dtype=torch.bfloat16):
-            loss, parts = policy.forward(batch)
+        loss, parts = policy.forward(batch)   # fp32: a ~50M model needs no mixed precision
         optimizer.zero_grad(set_to_none=True)
         loss.backward()
         torch.nn.utils.clip_grad_norm_(policy.parameters(), 10.0)

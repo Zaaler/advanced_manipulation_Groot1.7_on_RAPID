@@ -5,12 +5,14 @@
 # batch as D_overlay_offset101, so it differs only by the screws removed (and so ~20% fewer episodes:
 # run it on seen screws too, in the same session, as the control for that).
 #
+#   SCREWS="Screw_1 Screw_6 ..." BUILD_ONLY=1 scripts/train_d_overlay_offset_heldout.sh
+#       (build the set and its previews only: inspect them, and the ACT baseline can use the set)
 #   SCREWS="Screw_1 Screw_6 ..." setsid nohup scripts/train_d_overlay_offset_heldout.sh \
 #       > ~/groot_runs/train_d_overlay_offset_heldout_console.log 2>&1 &
 #
-# Run with the robot idle and both policy servers stopped (training needs ~120 GB), on the user's
-# word. Builds the set (skipped if built for the same screws), its stats, 5 previews; trains,
-# saving every 2,000 steps (the Thor lost power once mid-session: a checkpoint is a usable model);
+# Train with the robot idle and both policy servers stopped (each holds GPU memory; the smoke run
+# peaked at 73 GB of 122), on the user's word. Disk: five checkpoints of ~24 GB.
+# Builds the set (skipped if built for the same screws), its stats, 5 previews; trains, saving every 2,000 steps (the Thor lost power once mid-session: a checkpoint is a usable model);
 # scores the checkpoints on the held-out screws; then removes the optimizer state of the last one.
 set -uo pipefail
 : "${SCREWS:?set SCREWS to the held-out screws, e.g. SCREWS=\"Screw_1 Screw_6\"}"
@@ -40,6 +42,7 @@ if [ "$(cat "$G/$SET/held_out_screws.txt" 2>/dev/null)" != "$SCREWS" ] || \
   python "$HERE/scripts/preview_training_set.py" "$G/$SET" --n 5
   echo "$SCREWS" > "$G/$SET/held_out_screws.txt"
 fi
+[ -n "${BUILD_ONLY:-}" ] && { echo "$(date '+%F %T') $SET built (BUILD_ONLY): previews in $G/$SET/preview"; exit 0; }
 
 echo "$(date '+%F %T') start $SET: $STEPS steps, checkpoint every $SAVE"
 "$HERE/scripts/finetune.sh" "$G/$SET" "$STEPS" 32 "$SAVE" "$G/${SET}_holdout" || echo "$(date '+%F %T') $SET failed"
