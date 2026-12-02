@@ -34,6 +34,14 @@ computed causally over the whole source episode before any trim:
 With the same sources, filters and seed, the episodes picked are those of the set built without
 --cue, so the variants differ only in their input.
 
+--exclude-screws Screw_A Screw_B ... --train-from <set>/manifest.json (2026-12-01, held-out screws):
+the training episodes are exactly that set's, minus every episode on the named screws, and
+<out>_holdout is every usable episode on those screws (from all sources), so the new set is a
+subset of the old one and its holdout is screws the policy never saw. The screw of an episode is
+the target name collect_picks logged for it in <source>/sessions/*.jsonl. --n and --holdout are
+ignored in this mode (give --n anyway: one per source). The build refuses if a training target
+lies within 10 mm of a held-out screw.
+
 --standard-config keeps only episodes that start in the arm configuration the cell now plans in
 (elbow negative, shoulder pan within +-180 deg: the joint windows of 2026-11-27). 12 early
 successes start elbow-flipped or with the pan wrapped by 360 deg: the same picture with joint
@@ -85,6 +93,18 @@ def episode_files(root, info, index):
 
 
 RANDOMIZE_FILTERS = {'centred': False, 'randomized': True}
+
+
+def screw_names(root):
+    """episode_id -> the screw name collect_picks logged for it (<root>/sessions/*.jsonl)."""
+    names = {}
+    sessions = os.path.join(root, 'sessions')
+    for name in sorted(os.listdir(sessions)) if os.path.isdir(sessions) else []:
+        if name.endswith('.jsonl'):
+            for trial in load_jsonl(os.path.join(sessions, name)):
+                if trial.get('episode_id'):
+                    names[trial['episode_id']] = trial.get('target')
+    return names
 
 
 def parse_source(spec):
@@ -314,6 +334,36 @@ def report(name, states, actions):
         print(f"  {name:<14} {1000 * states[:, j].min():9.2f} .. {1000 * states[:, j].max():9.2f} mm")
 
 
+def held_out_screws(sources, screws, manifest_path):
+    """(holdout, train) for --exclude-screws: train = the manifest's episodes off those screws,
+    holdout = every usable episode on them."""
+    screws = set(screws)
+    usable = {(e[0], e[1]): e for _, episodes in sources for e in episodes}
+    names = {}
+    for root in {key[0] for key in usable}:
+        names.update(screw_names(root))
+    screw_of = {key: names.get(e[2].get('episode_id')) for key, e in usable.items()}
+    unknown = screws - set(screw_of.values())
+    if unknown:
+        sys.exit(f"no usable episode on {sorted(unknown)} (names from <source>/sessions)")
+    manifest = load_json(os.path.expanduser(manifest_path))
+    wanted = {(os.path.abspath(m['source']), m['source_episode_index']) for m in manifest['episodes']}
+    missing = wanted - set(usable)
+    if missing:
+        sys.exit(f"{len(missing)} of {manifest_path}'s episodes are not usable with these filters: "
+                 f"{sorted(missing)[:5]}")
+    holdout = [usable[k] for k in sorted(usable) if screw_of[k] in screws]
+    train = [usable[k] for k in sorted(wanted) if screw_of[k] not in screws]
+    held_xy = [e[2]['target'][:2] for e in holdout]
+    close = [(screw_of[(e[0], e[1])], e[1]) for e in train
+             if any(np.hypot(*np.subtract(e[2]['target'][:2], xy)) < 0.010 for xy in held_xy)]
+    if close:
+        sys.exit(f"training episodes within 10 mm of a held-out screw: {close}")
+    print(f"held out {sorted(screws)}: {len(holdout)} episodes to the holdout; "
+          f"{len(train)} of the manifest's {len(wanted)} train")
+    return holdout, train
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument('--source', required=True, nargs='+',
@@ -327,7 +377,11 @@ def main():
     p.add_argument('--trim-still', action='store_true', help='drop the frames where nothing moves (see above)')
     p.add_argument('--standard-config', action='store_true', help='only episodes in the current arm configuration')
     p.add_argument('--cue', choices=['overlay', 'overlay+offset', 'offset'], default=None, help='add the target cue (see above)')
+    p.add_argument('--exclude-screws', nargs='+', default=None, help='hold these screws out (see above)')
+    p.add_argument('--train-from', default=None, help="with --exclude-screws: an existing set's manifest.json")
     args = p.parse_args()
+    if bool(args.exclude_screws) != bool(args.train_from):
+        sys.exit('--exclude-screws and --train-from go together')
 
     if len(args.n) != len(args.source):
         sys.exit(f"give one --n per --source ({len(args.source)} sources, {len(args.n)} counts)")
@@ -342,6 +396,9 @@ def main():
         sys.exit('give at most one --holdout per --source')
     holdouts = args.holdout + [0] * (len(sources) - len(args.holdout))
     holdout, train = [], []
+    if args.exclude_screws:
+        holdout, train = held_out_screws(sources, args.exclude_screws, args.train_from)
+        sources = []
     for (_, episodes), count, held_count in zip(sources, args.n, holdouts):
         # One generator per source, seeded alike: a source's draws do not depend on the others.
         rng = random.Random(args.seed)
