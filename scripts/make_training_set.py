@@ -38,9 +38,11 @@ With the same sources, filters and seed, the episodes picked are those of the se
 the training episodes are exactly that set's, minus every episode on the named screws, and
 <out>_holdout is every usable episode on those screws (from all sources), so the new set is a
 subset of the old one and its holdout is screws the policy never saw. The screw of an episode is
-the target name collect_picks logged for it in <source>/sessions/*.jsonl. --n and --holdout are
-ignored in this mode (give --n anyway: one per source). The build refuses if a training target
-lies within 10 mm of a held-out screw.
+the target name collect_picks logged for it in <source>/sessions/*.jsonl. --holdout is ignored in
+this mode. --n (one per source) caps each source's training episodes: below a source's share they
+are subsampled by the seeded round-robin over screws, so with the same seed a smaller --n takes a
+prefix of a larger one's picks and the sets nest (2026-12-02, the data curve with screws held
+out). The build refuses if a training target lies within 10 mm of a held-out screw.
 
 --standard-config keeps only episodes that start in the arm configuration the cell now plans in
 (elbow negative, shoulder pan within +-180 deg: the joint windows of 2026-11-27). 12 early
@@ -398,6 +400,13 @@ def main():
     holdout, train = [], []
     if args.exclude_screws:
         holdout, train = held_out_screws(sources, args.exclude_screws, args.train_from)
+        capped = []
+        for source, count in zip(args.source, args.n):   # each source's cap (centred / randomized)
+            randomize = parse_source(source)[1]
+            pool = [e for e in train if randomize is None or bool(e[2].get('randomize')) == randomize]
+            capped += pool if count >= len(pool) else spread_sample(pool, count, random.Random(args.seed))
+            print(f"{source}: {min(count, len(pool))} of {len(pool)} training episodes")
+        train = sorted(capped, key=lambda e: (e[0], e[1]))
         sources = []
     for (_, episodes), count, held_count in zip(sources, args.n, holdouts):
         # One generator per source, seeded alike: a source's draws do not depend on the others.
