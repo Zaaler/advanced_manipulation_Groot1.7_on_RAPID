@@ -14,6 +14,9 @@
 # open-loop MAE against "hold still", and the behaviour tests) within minutes of being saved,
 # while training goes on, so a bad run shows at its first checkpoint: watch
 # <run>/eval/evaluation.txt. The backbone stays frozen; the projector and the action head train.
+#
+# EXCLUDE_STATE=1: a vision-only policy, the model's state input zeroed in training, evaluation and
+# serving (scripts/launch_finetune_exclude_state.py); the run folder gets a _nostate suffix.
 set -euo pipefail
 
 DATA=$(realpath "${1:?usage: $0 <training set> [steps] [batch]}")
@@ -27,7 +30,10 @@ HERE=$(cd "$(dirname "$0")/.." && pwd)
 CONFIG="$HERE/ur16e/ur16e_config.py"
 # The cue sets (make_training_set.py --cue overlay+offset) carry the "target" state key.
 grep -q '"target"' "$DATA/meta/modality.json" && CONFIG="$HERE/ur16e/ur16e_cue_config.py"
-RUN=~/groot_runs/$(basename "$DATA")_${STEPS}steps_$(date +%Y%m%d-%H%M)
+EXCLUDE_STATE=${EXCLUDE_STATE:-0}
+LAUNCH=gr00t/experiment/launch_finetune.py
+[ "$EXCLUDE_STATE" = 1 ] && LAUNCH="$HERE/scripts/launch_finetune_exclude_state.py"
+RUN=~/groot_runs/$(basename "$DATA")$([ "$EXCLUDE_STATE" = 1 ] && echo _nostate)_${STEPS}steps_$(date +%Y%m%d-%H%M)
 # Colour jitter: narrowed for the one-scene collection with depth (brain decision 2026-11-29; it would
 # also tint the cue sets' circle and X); the A/B/C sets of 2026-11-28 trained with the wide one.
 JITTER=${JITTER:-"brightness 0.1 contrast 0.1 saturation 0.1 hue 0.02"}
@@ -56,7 +62,7 @@ WATCH=$!
 trap 'kill $TEGRA $WATCH 2>/dev/null || true' EXIT
 
 start=$(date +%s)
-python gr00t/experiment/launch_finetune.py \
+python "$LAUNCH" \
   --base-model-path nvidia/GR00T-N1.7-3B \
   --dataset-path "$DATA" \
   --embodiment-tag NEW_EMBODIMENT \
